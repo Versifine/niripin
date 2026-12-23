@@ -30,7 +30,7 @@ from .annotations import (
 )
 from .capture import copy_image_to_clipboard, copy_text_to_clipboard, save_image, send_notification
 from .config import Config
-from .ui_theme import make_icon_button
+from .ui_theme import PassThroughFixed, make_icon_button
 from .vision_client import VisionClient
 
 SHADOW_PAD = 12
@@ -212,7 +212,7 @@ class PinWindow(Gtk.Window):
         self.canvas = PinCanvas(self)
         self.canvas_overlay.set_child(self.canvas)
 
-        self.text_fixed = Gtk.Fixed()
+        self.text_fixed = PassThroughFixed()
         self.canvas_overlay.add_overlay(self.text_fixed)
         self.outer_box.append(self.canvas_overlay)
 

@@ -39,7 +39,7 @@ from .capture import (
 )
 from .config import Config
 from .niri_ipc import OutputInfo, get_focused_output_name, get_outputs, get_visible_window_rects_by_output
-from .ui_theme import make_icon_button
+from .ui_theme import PassThroughFixed, make_icon_button
 from .vision_client import VisionClient
 
 HANDLE_SIZE = 8
@@ -136,7 +136,9 @@ class MonitorOverlay(Gtk.Window):
 
         self.add_css_class("niripin-overlay")
         self.set_decorated(False)
-        self.set_resizable(False)
+        # Must remain resizable so gtk4-layer-shell stretches across all 4 anchored monitor edges!
+        self.set_resizable(True)
+        self.set_default_size(output.logical_w, output.logical_h)
 
         # Configure Gtk4LayerShell to cover the entire output (including bars)
         Gtk4LayerShell.init_for_window(self)
@@ -212,8 +214,9 @@ class MonitorOverlay(Gtk.Window):
         self.canvas = CaptureCanvas(self)
         self.root_overlay.set_child(self.canvas)
 
-        self.hud_fixed = Gtk.Fixed()
-        self.hud_fixed.set_can_target(True)
+        self.hud_fixed = PassThroughFixed()
+        self.hud_fixed.set_hexpand(True)
+        self.hud_fixed.set_vexpand(True)
         self.root_overlay.add_overlay(self.hud_fixed)
         self.set_child(self.root_overlay)
 
@@ -520,6 +523,7 @@ class MonitorOverlay(Gtk.Window):
     def _on_drag_begin(self, _gesture: Gtk.GestureDrag, x: float, y: float) -> None:
         self.session.focus_overlay(self)
         self._commit_text_entry()
+        self.pointer_x, self.pointer_y = x, y
         self.drag_start = (x, y)
         self.last_drag_pt = (x, y)
         self.drag_moved = False
@@ -528,6 +532,7 @@ class MonitorOverlay(Gtk.Window):
         self.session.clear_other_selections(self)
 
         if self.sel_rect is None:
+            self._update_hover_box()
             self.drag_mode = "create"
             return
 
@@ -535,7 +540,6 @@ class MonitorOverlay(Gtk.Window):
         if handle is not None:
             self.drag_mode = f"resize_{handle}"
             self.drag_orig_sel = list(self.sel_rect)
-            self._dismiss_ocr_panel()
             return
 
         if self._in_selection(x, y):
@@ -568,6 +572,11 @@ class MonitorOverlay(Gtk.Window):
                 self.canvas.queue_draw()
                 return
 
+            # If clicking directly on an OCR text box, let _on_left_press toggle selection instead of dragging
+            if self.ocr_result and self._hit_ocr_box_index(x, y) is not None:
+                self.drag_mode = None
+                return
+
             # Pointer mode: check if clicking an existing annotation to drag it
             hit_idx = None
             for idx in range(len(self.ann_stack.items) - 1, -1, -1):
@@ -584,7 +593,6 @@ class MonitorOverlay(Gtk.Window):
             self.ann_stack.selected_idx = None
             self.drag_mode = "move"
             self.drag_orig_sel = list(self.sel_rect)
-            self._dismiss_ocr_panel()
             return
 
         # Clicked outside existing selection with no active tool -> start new selection
@@ -615,12 +623,16 @@ class MonitorOverlay(Gtk.Window):
                 self.toolbar.set_visible(False)
                 self.subbar.set_visible(False)
         elif mode == "move" and self.sel_rect is not None:
+            if self.drag_moved and self._ocr_panel is not None:
+                self._dismiss_ocr_panel()
             ox0, oy0, ow, oh = self.drag_orig_sel
             nx = max(0.0, min(cw - ow, ox0 + ox))
             ny = max(0.0, min(ch - oh, oy0 + oy))
             self.sel_rect = [nx, ny, ow, oh]
             self._position_toolbars()
         elif mode and mode.startswith("resize_") and self.sel_rect is not None:
+            if self.drag_moved and self._ocr_panel is not None:
+                self._dismiss_ocr_panel()
             handle = mode.split("_", 1)[1]
             ox0, oy0, ow, oh = self.drag_orig_sel
             x1, y1, x2, y2 = ox0, oy0, ox0 + ow, oy0 + oh
@@ -1082,9 +1094,9 @@ class MonitorOverlay(Gtk.Window):
         self.canvas.queue_draw()
         return False
 
-    def _try_click_ocr_box(self, x: float, y: float) -> bool:
+    def _hit_ocr_box_index(self, x: float, y: float) -> int | None:
         if not self.ocr_result or not self.sel_rect:
-            return False
+            return None
         sx, sy, sw, sh = self.sel_rect
         img_w = max(1.0, float(self.ocr_result.get("width", sw)))
         img_h = max(1.0, float(self.ocr_result.get("height", sh)))
@@ -1093,14 +1105,20 @@ class MonitorOverlay(Gtk.Window):
         for idx, item in enumerate(self.ocr_result.get("lines") or []):
             bx, by, bw, bh = item["rect"]
             if bx - 4 <= rx <= bx + bw + 4 and by - 4 <= ry <= by + bh + 4:
-                if idx in self.ocr_selected_indices:
-                    self.ocr_selected_indices.remove(idx)
-                else:
-                    self.ocr_selected_indices.add(idx)
-                self._sync_ocr_panel_selection()
-                self.canvas.queue_draw()
-                return True
-        return False
+                return idx
+        return None
+
+    def _try_click_ocr_box(self, x: float, y: float) -> bool:
+        idx = self._hit_ocr_box_index(x, y)
+        if idx is None:
+            return False
+        if idx in self.ocr_selected_indices:
+            self.ocr_selected_indices.remove(idx)
+        else:
+            self.ocr_selected_indices.add(idx)
+        self._sync_ocr_panel_selection()
+        self.canvas.queue_draw()
+        return True
 
     def _show_ocr_panel(self, res: dict[str, Any]) -> None:
         self._dismiss_ocr_panel()

@@ -447,3 +447,22 @@ def make_icon_button(
     btn.set_child(da)
     btn.connect("clicked", on_click)
     return btn
+
+
+class PassThroughFixed(Gtk.Fixed):
+    """Gtk.Fixed overlay that passes pointer hit-tests through empty space to widgets underneath."""
+
+    def do_contains(self, x: float, y: float) -> bool:
+        child = self.get_first_child()
+        while child is not None:
+            if child.get_visible() and child.get_can_target():
+                ok, rect = child.compute_bounds(self)
+                if ok:
+                    rx = rect.origin.x
+                    ry = rect.origin.y
+                    rw = rect.size.width
+                    rh = rect.size.height
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        return True
+            child = child.get_next_sibling()
+        return False
