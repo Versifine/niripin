@@ -1,0 +1,40 @@
+# NiriPin configuration file
+# Copy to ~/.config/niripin/config.toml
+
+[general]
+# Default screenshot save directory (auto-detects ~/Pictures/Screenshots or ~/图片/截图 if omitted)
+# save_dir = "~/Pictures/Screenshots"
+
+# Default recording save directory (MP4 / GIF)
+# record_dir = "~/Videos/Recordings"
+
+# Output filename patterns (strftime)
+filename_pattern = "NiriPin_%Y-%m-%d_%H-%M-%S.png"
+record_pattern = "NiriPin_%Y-%m-%d_%H-%M-%S"
+
+# Accent color for selection box, handles, and UI (auto-synced from Niri/Noctalia if omitted)
+# accent_color = "#7aa2f7"
+
+# Default text annotation font family & size
+# font_family = "Noto Sans CJK SC"
+font_size = 18
+
+# Behavior toggles
+copy_after_save = true
+save_on_copy = false
+show_notifications = true
+show_magnifier = true
+smart_snap = true
+
+# Annotation defaults
+default_stroke_width = 3.0
+default_color = "#ff3b30"
+default_mosaic_size = 12
+
+# Recording & Scroll Capture settings
+gif_fps = 15
+mp4_fps = 30
+scroll_interval_ms = 220
+
+# Pin window defaults
+pin_default_opacity = 1.0
