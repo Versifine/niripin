@@ -1682,12 +1682,17 @@ class CaptureSession:
 
         # Defer follow-up modes slightly so compositor cleanly unmaps overlay surfaces first!
         if pin_result is not None and self.on_pin:
-            GLib.idle_add(self.on_pin, pin_result)
+            GLib.timeout_add(45, self._launch_pin, pin_result)
         elif scroll_result is not None and self.on_scroll:
             GLib.timeout_add(90, self._launch_scroll, scroll_result)
         elif record_result is not None and self.on_record:
             res, fmt = record_result
             GLib.timeout_add(90, self._launch_record, res, fmt)
+
+    def _launch_pin(self, res: SelectionResult) -> bool:
+        if self.on_pin:
+            self.on_pin(res)
+        return False
 
     def _launch_scroll(self, res: SelectionResult) -> bool:
         if self.on_scroll:

@@ -139,6 +139,7 @@ class NiriPinDaemon(Gtk.Application):
                 "version": __version__,
                 "pid": os.getpid(),
                 "pins": len(self.pins),
+                "pins_detail": [p.info_dict() for p in self.pins],
                 "pins_hidden": self._pins_hidden,
                 "capturing": self.active_session is not None,
                 "recording": self.active_recorder is not None,
@@ -177,6 +178,17 @@ class NiriPinDaemon(Gtk.Application):
         if cmd == "clear-pins":
             self.close_all_pins()
             return {"ok": True}
+
+        if cmd == "center-pins":
+            mon, _scale, _mw, _mh = self._focused_monitor_and_info()
+            self._pins_hidden = False
+            for idx, pin in enumerate(list(self.pins)):
+                pin.set_click_through(False)
+                pin.center_on_monitor(mon)
+                pin.pos_x += (idx % 6) * 20
+                pin.pos_y += (idx % 6) * 20
+                pin._apply_margins()
+            return {"ok": True, "count": len(self.pins)}
 
         if cmd == "pin-clipboard":
             ok, msg = self.pin_from_clipboard()

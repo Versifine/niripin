@@ -26,6 +26,7 @@ COMMANDS = (
     "pin-clipboard",
     "toggle-pins",
     "unghost",
+    "center-pins",
     "clear-pins",
     "stop-active",
     "status",

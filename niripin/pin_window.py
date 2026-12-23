@@ -21,7 +21,6 @@ from gi.repository import Gdk, GLib, Graphene, Gtk, Gtk4LayerShell, Pango, Pango
 
 from .annotations import (
     PALETTE_COLORS,
-    STROKE_PRESETS,
     Annotation,
     AnnotationStack,
     ToolType,
@@ -53,7 +52,6 @@ def render_text_card_pil(text: str, font_family: str = "Noto Sans CJK SC", scale
     text = text.strip()[:4000]
     pad = 18
     max_logical_w = 540
-    # Measure with temporary 1x1 cairo surface
     tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
     tcr = cairo.Context(tmp)
     layout = PangoCairo.create_layout(tcr)
@@ -72,7 +70,6 @@ def render_text_card_pil(text: str, font_family: str = "Noto Sans CJK SC", scale
     cr = cairo.Context(surf)
     cr.scale(scale, scale)
 
-    # Dark frosted card background
     cr.set_source_rgba(0.10, 0.11, 0.15, 0.96)
     cr.rectangle(0, 0, lw, lh)
     cr.fill()
@@ -111,21 +108,18 @@ class PinCanvas(Gtk.Widget):
         img_w = max(1.0, w - pad * 2.0)
         img_h = max(1.0, h - pad * 2.0)
 
-        # 1. Soft shadow + frame behind image
         cr_bg = snapshot.append_cairo(Graphene.Rect().init(0.0, 0.0, w, h))
         pin.draw_frame_shadow(cr_bg, pad, img_w, img_h)
 
-        # 2. GPU native-DPI image texture
         img_rect = Graphene.Rect().init(pad, pad, img_w, img_h)
         snapshot.append_texture(pin.texture, img_rect)
 
-        # 3. Border, annotations, OCR highlights, transient status badge
         cr_fg = snapshot.append_cairo(Graphene.Rect().init(0.0, 0.0, w, h))
         pin.draw_foreground_overlay(cr_fg, pad, img_w, img_h)
 
 
 class PinWindow(Gtk.Window):
-    """Always-on-top frameless pinned screenshot window (supports zoom, opacity, OCR, edit, fold, click-through)."""
+    """Always-on-top frameless pinned screenshot window (zoom, opacity, OCR, edit, fold, click-through)."""
 
     def __init__(
         self,
@@ -162,9 +156,18 @@ class PinWindow(Gtk.Window):
         self.click_through: bool = False
         self.source_text: str | None = source_text
 
-        self.pos_x: int = max(0, pos_x - SHADOW_PAD)
-        self.pos_y: int = max(0, pos_y - SHADOW_PAD)
-        self._last_drag_us: int = 0
+        self.pos_x: int = int(pos_x - SHADOW_PAD)
+        self.pos_y: int = int(pos_y - SHADOW_PAD)
+
+        # Unified pointer drag state (VSync frame-synced to prevent Wayland margin runaway!)
+        self._ptr_mode: str = "none"  # 'none' | 'move' | 'draw' | 'ocr_select'
+        self._grab_x: float = 0.0
+        self._grab_y: float = 0.0
+        self._cur_ptr_x: float = 0.0
+        self._cur_ptr_y: float = 0.0
+        self._move_pending: bool = False
+        self._move_wait_frame: int = -1
+        self._move_tick_id: int = 0
 
         # Secondary annotation state
         self.edit_mode: bool = False
@@ -190,7 +193,7 @@ class PinWindow(Gtk.Window):
         self._badge_timer: int = 0
         self._hovered: bool = False
 
-        # Configure window as LayerShell LAYER_TOP sticky floating pin
+        # Configure window as LayerShell LAYER_TOP sticky floating pin with exact screen coords
         self.add_css_class("niripin-pin")
         self.set_decorated(False)
         self.set_resizable(False)
@@ -202,11 +205,11 @@ class PinWindow(Gtk.Window):
             Gtk4LayerShell.set_monitor(self, monitor)
         Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
         Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.LEFT, True)
-        Gtk4LayerShell.set_exclusive_zone(self, 0)
+        # Ignore bar exclusive zones so pin appears at exact screen coordinates matching overlay
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
         Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
-        self._apply_margins()
 
-        # Layout: vertical box -> Overlay(PinCanvas + Fixed for inline text) + optional edit bar
+        # Layout: vertical box -> Overlay(PinCanvas + PassThroughFixed for inline text) + optional edit bar
         self.outer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.canvas_overlay = Gtk.Overlay()
         self.canvas = PinCanvas(self)
@@ -225,8 +228,10 @@ class PinWindow(Gtk.Window):
         self.set_child(self.outer_box)
         self._menu_popover: Gtk.Popover | None = None
 
+        self._apply_margins()
         self._update_size()
         self._connect_events()
+        self._show_badge("已贴图 · 拖拽 / 滚轮缩放 / 右键菜单", duration_ms=1800)
 
     def _build_edit_bar(self) -> Gtk.Box:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
@@ -271,7 +276,9 @@ class PinWindow(Gtk.Window):
         bar.append(sep2)
         bar.append(make_icon_button("undo", "撤销 (Ctrl+Z)", lambda _b: self._do_undo(), size=16))
         bar.append(make_icon_button("copy", "复制结果 (Ctrl+C)", lambda _b: self.copy_image(), size=16))
-        bar.append(make_icon_button("check", "完成标注 (E)", lambda _b: self.toggle_edit_mode(), size=16, extra_class="confirm"))
+        bar.append(
+            make_icon_button("check", "完成标注 (E)", lambda _b: self.toggle_edit_mode(), size=16, extra_class="confirm")
+        )
 
         self._sync_edit_bar()
         return bar
@@ -297,7 +304,14 @@ class PinWindow(Gtk.Window):
         self.active_color = color
         self._sync_edit_bar()
 
-    # ── Geometry, margins, and multi-monitor handoff ──────────────────────────
+    # ── Geometry, strict screen clamping, and monitor switching ───────────────
+
+    def _monitor_bounds(self) -> tuple[int, int]:
+        if self.monitor is not None:
+            g = self.monitor.get_geometry()
+            if g.width > 0 and g.height > 0:
+                return int(g.width), int(g.height)
+        return 1920, 1080
 
     def _current_img_size(self) -> tuple[int, int]:
         if self.folded:
@@ -305,6 +319,21 @@ class PinWindow(Gtk.Window):
         w = max(36, int(round(self.base_logical_w * self.zoom)))
         h = max(36, int(round(self.base_logical_h * self.zoom)))
         return w, h
+
+    def _clamp_position(self) -> None:
+        """Guarantee at least a generous visible slice of the pin stays inside monitor bounds."""
+        mw, mh = self._monitor_bounds()
+        iw, ih = self._current_img_size()
+        cw = iw + SHADOW_PAD * 2
+        ch = ih + SHADOW_PAD * 2
+        keep_x = min(96, max(48, iw // 2))
+        keep_y = min(72, max(48, ih // 2))
+        min_x = -(cw - keep_x)
+        max_x = mw - keep_x
+        min_y = -(ch - keep_y)
+        max_y = mh - keep_y
+        self.pos_x = max(min_x, min(max_x, int(self.pos_x)))
+        self.pos_y = max(min_y, min(max_y, int(self.pos_y)))
 
     def _update_size(self) -> None:
         iw, ih = self._current_img_size()
@@ -314,44 +343,67 @@ class PinWindow(Gtk.Window):
         total_h = ch + (44 if self.edit_mode and not self.folded else 0)
         total_w = max(cw, 450 if self.edit_mode and not self.folded else cw)
         self.set_default_size(total_w, total_h)
+        self._apply_margins()
         self.canvas.queue_draw()
 
     def _apply_margins(self) -> None:
+        self._clamp_position()
         Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.LEFT, int(self.pos_x))
         Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, int(self.pos_y))
 
-    def _maybe_transfer_monitor(self) -> None:
-        """Seamlessly hand off pin to adjacent monitor when dragged past screen border."""
-        if self.monitor is None:
-            return
+    def center_on_monitor(self, monitor: Gdk.Monitor | None = None) -> None:
+        if monitor is not None and monitor is not self.monitor:
+            self.monitor = monitor
+            Gtk4LayerShell.set_monitor(self, monitor)
+        mw, mh = self._monitor_bounds()
+        iw, ih = self._current_img_size()
+        self.pos_x = max(0, (mw - iw) // 2 - SHADOW_PAD)
+        self.pos_y = max(0, (mh - ih) // 2 - SHADOW_PAD)
+        self._apply_margins()
+        self.set_visible(True)
+        self._show_badge("已居中恢复")
+
+    def move_to_next_monitor(self) -> None:
         disp = Gdk.Display.get_default()
         if disp is None:
             return
-        cur_g = self.monitor.get_geometry()
-        iw, ih = self._current_img_size()
-        cx_global = cur_g.x + self.pos_x + iw // 2
-        cy_global = cur_g.y + self.pos_y + ih // 2
-
         mlist = disp.get_monitors()
-        for i in range(mlist.get_n_items()):
-            m = mlist.get_item(i)
+        mons = [mlist.get_item(i) for i in range(mlist.get_n_items())]
+        if len(mons) < 2:
+            return
+        cur_idx = 0
+        for i, m in enumerate(mons):
             if m is self.monitor:
-                continue
-            mg = m.get_geometry()
-            if mg.x <= cx_global < mg.x + mg.width and mg.y <= cy_global < mg.y + mg.height:
-                self.monitor = m
-                Gtk4LayerShell.set_monitor(self, m)
-                self.pos_x = cx_global - mg.x - iw // 2
-                self.pos_y = cy_global - mg.y - ih // 2
-                self._apply_margins()
-                return
+                cur_idx = i
+                break
+        target = mons[(cur_idx + 1) % len(mons)]
+        self.center_on_monitor(target)
+        conn = target.get_connector() or "另一屏幕"
+        self._show_badge(f"已移至 {conn}")
 
-    # ── Event handling ────────────────────────────────────────────────────────
+    def info_dict(self) -> dict[str, Any]:
+        iw, ih = self._current_img_size()
+        return {
+            "output": self.monitor.get_connector() if self.monitor else None,
+            "x": self.pos_x,
+            "y": self.pos_y,
+            "w": iw,
+            "h": ih,
+            "zoom": round(self.zoom, 2),
+            "opacity": round(self.pin_opacity, 2),
+            "visible": self.get_visible(),
+            "mapped": self.get_mapped(),
+            "folded": self.folded,
+            "click_through": self.click_through,
+        }
+
+    # ── Event handling (unified press / motion / release + VSync tick drag) ──
 
     def _connect_events(self) -> None:
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", self._on_enter)
         motion.connect("leave", self._on_leave)
+        motion.connect("motion", self._on_motion)
         self.canvas.add_controller(motion)
 
         scroll = Gtk.EventControllerScroll()
@@ -362,6 +414,7 @@ class PinWindow(Gtk.Window):
         click_left = Gtk.GestureClick()
         click_left.set_button(1)
         click_left.connect("pressed", self._on_left_press)
+        click_left.connect("released", self._on_left_release)
         self.canvas.add_controller(click_left)
 
         click_mid = Gtk.GestureClick()
@@ -374,19 +427,13 @@ class PinWindow(Gtk.Window):
         click_right.connect("pressed", self._on_right_press)
         self.canvas.add_controller(click_right)
 
-        drag = Gtk.GestureDrag()
-        drag.set_button(1)
-        drag.connect("drag-begin", self._on_drag_begin)
-        drag.connect("drag-update", self._on_drag_update)
-        drag.connect("drag-end", self._on_drag_end)
-        self.canvas.add_controller(drag)
-
         key = Gtk.EventControllerKey()
         key.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key)
 
     def _on_enter(self, *_a: Any) -> None:
         self._hovered = True
+        self.canvas.set_cursor_from_name("crosshair" if self.edit_mode else "grab")
         self.canvas.queue_draw()
 
     def _on_leave(self, *_a: Any) -> None:
@@ -412,40 +459,56 @@ class PinWindow(Gtk.Window):
             old_w, old_h = self._current_img_size()
             self.zoom = new_zoom
             new_w, new_h = self._current_img_size()
-            # Keep center roughly anchored while zooming
             self.pos_x += (old_w - new_w) // 2
             self.pos_y += (old_h - new_h) // 2
-            self._apply_margins()
             self._update_size()
             self._show_badge(f"{int(round(self.zoom * 100))}%")
         return True
 
+    def _frame_counter(self) -> int:
+        fc = self.get_frame_clock()
+        return int(fc.get_frame_counter()) if fc is not None else 0
+
+    def _stop_move_tick(self) -> None:
+        if self._move_tick_id:
+            self.remove_tick_callback(self._move_tick_id)
+            self._move_tick_id = 0
+        self._move_pending = False
+        self._move_wait_frame = -1
+
+    def _on_move_tick(self, _widget: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
+        if self._ptr_mode != "move":
+            self._move_tick_id = 0
+            return GLib.SOURCE_REMOVE
+        fc = int(frame_clock.get_frame_counter())
+        if self._move_pending and fc >= self._move_wait_frame:
+            dx = int(round(self._cur_ptr_x - self._grab_x))
+            dy = int(round(self._cur_ptr_y - self._grab_y))
+            self._move_pending = False
+            if dx != 0 or dy != 0:
+                self.pos_x += dx
+                self.pos_y += dy
+                self._apply_margins()
+                # Wait one full compositor presentation before consuming next surface-relative delta
+                self._move_wait_frame = fc + 1
+        return GLib.SOURCE_CONTINUE
+
     def _on_left_press(self, _gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        self._commit_text_entry()
+        self._grab_x, self._grab_y = x, y
+        self._cur_ptr_x, self._cur_ptr_y = x, y
+
         if self.folded:
             if n_press >= 2:
                 self.toggle_fold()
-            return
-
-        if self.ocr_active and not self.edit_mode:
-            if self._try_click_ocr(x, y):
                 return
-
-        if n_press == 2 and not self.edit_mode:
-            # PixPin double-click closes pin (or unfolds)
-            self.close_pin()
-
-    def _on_right_press(self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
-        self._show_context_menu(x, y)
-
-    def _on_drag_begin(self, _gesture: Gtk.GestureDrag, x: float, y: float) -> None:
-        self._commit_text_entry()
-        self._drag_mode = "move"
-        self._drag_start = (x, y)
-
-        if self.folded:
+            self._start_move_drag()
             return
 
-        # Convert widget coords to base-logical image coordinates (zoom-independent!)
+        if n_press == 2 and not self.edit_mode and not (self.ocr_active and self._hit_ocr_index(x, y) is not None):
+            self.close_pin()
+            return
+
         ix = (x - SHADOW_PAD) / max(self.zoom, 0.05)
         iy = (y - SHADOW_PAD) / max(self.zoom, 0.05)
         in_img = 0.0 <= ix <= self.base_logical_w and 0.0 <= iy <= self.base_logical_h
@@ -453,9 +516,9 @@ class PinWindow(Gtk.Window):
         if self.edit_mode and in_img:
             if self.active_tool == "text":
                 self._open_text_entry(x, y, ix, iy)
-                self._drag_mode = "none"
+                self._ptr_mode = "none"
                 return
-            self._drag_mode = "draw"
+            self._ptr_mode = "draw"
             self.ann_stack.active = Annotation(
                 kind=self.active_tool,
                 color=self.active_color,
@@ -474,33 +537,30 @@ class PinWindow(Gtk.Window):
             return
 
         if self.ocr_active and in_img and self._hit_ocr_index(x, y) is not None:
-            # Drag-select across OCR lines directly on the pinned image!
-            self._drag_mode = "ocr_select"
+            self._ptr_mode = "ocr_select"
             self._ocr_drag_rect = (x, y, 0.0, 0.0)
             self.canvas.queue_draw()
             return
 
-        self._last_drag_us = 0
+        self._start_move_drag()
 
-    def _on_drag_update(self, _gesture: Gtk.GestureDrag, ox: float, oy: float) -> None:
-        if self._drag_mode == "move":
-            # Guard against multiple motion events arriving before Wayland commits the margin shift
-            now_us = GLib.get_monotonic_time()
-            if now_us - self._last_drag_us < 14_000:
-                return
-            dx = int(round(ox))
-            dy = int(round(oy))
-            if dx == 0 and dy == 0:
-                return
-            self._last_drag_us = now_us
-            self.pos_x += dx
-            self.pos_y += dy
-            self._apply_margins()
-        elif self._drag_mode == "draw" and self.ann_stack.active is not None:
-            sx0, sy0 = self._drag_start
-            cx, cy = sx0 + ox, sy0 + oy
-            ix = max(0.0, min(self.base_logical_w, (cx - SHADOW_PAD) / max(self.zoom, 0.05)))
-            iy = max(0.0, min(self.base_logical_h, (cy - SHADOW_PAD) / max(self.zoom, 0.05)))
+    def _start_move_drag(self) -> None:
+        self._ptr_mode = "move"
+        self._move_pending = False
+        self._move_wait_frame = self._frame_counter()
+        self.canvas.set_cursor_from_name("grabbing")
+        if not self._move_tick_id:
+            self._move_tick_id = self.add_tick_callback(self._on_move_tick)
+
+    def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        if self._ptr_mode == "move":
+            if self._frame_counter() >= self._move_wait_frame:
+                self._cur_ptr_x = x
+                self._cur_ptr_y = y
+                self._move_pending = True
+        elif self._ptr_mode == "draw" and self.ann_stack.active is not None:
+            ix = max(0.0, min(self.base_logical_w, (x - SHADOW_PAD) / max(self.zoom, 0.05)))
+            iy = max(0.0, min(self.base_logical_h, (y - SHADOW_PAD) / max(self.zoom, 0.05)))
             ann = self.ann_stack.active
             if ann.kind in ("brush", "highlight"):
                 if not ann.points or math.hypot(ix - ann.points[-1][0], iy - ann.points[-1][1]) >= 2.0:
@@ -508,35 +568,42 @@ class PinWindow(Gtk.Window):
             else:
                 ann.x2, ann.y2 = ix, iy
             self.canvas.queue_draw()
-        elif self._drag_mode == "ocr_select":
-            sx0, sy0 = self._drag_start
-            cx, cy = sx0 + ox, sy0 + oy
-            rx, ry = min(sx0, cx), min(sy0, cy)
-            rw, rh = abs(cx - sx0), abs(cy - sy0)
+        elif self._ptr_mode == "ocr_select":
+            rx, ry = min(self._grab_x, x), min(self._grab_y, y)
+            rw, rh = abs(x - self._grab_x), abs(y - self._grab_y)
             self._ocr_drag_rect = (rx, ry, rw, rh)
             self._select_ocr_in_rect(rx, ry, rw, rh)
             self.canvas.queue_draw()
 
-    def _on_drag_end(self, _gesture: Gtk.GestureDrag, _ox: float, _oy: float) -> None:
-        mode = self._drag_mode
-        self._drag_mode = "none"
-        if mode == "move":
-            self._maybe_transfer_monitor()
-        elif mode == "draw" and self.ann_stack.active is not None:
+    def _on_left_release(self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
+        mode = self._ptr_mode
+        self._ptr_mode = "none"
+        self._stop_move_tick()
+        self.canvas.set_cursor_from_name("crosshair" if self.edit_mode else "grab")
+
+        if mode == "draw" and self.ann_stack.active is not None:
             ann = self.ann_stack.active
             self.ann_stack.active = None
             self.ann_stack.push(ann)
             self.canvas.queue_draw()
         elif mode == "ocr_select":
+            dragged = math.hypot(x - self._grab_x, y - self._grab_y) >= 5.0
             self._ocr_drag_rect = None
-            if self.ocr_selected:
+            if not dragged:
+                self._try_click_ocr(x, y)
+            elif self.ocr_selected:
                 txt = self._selected_ocr_text()
                 if txt:
                     copy_text_to_clipboard(txt)
                     self._show_badge(f"已复制选中 {len(txt)} 字")
             self.canvas.queue_draw()
 
-    def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+    def _on_right_press(self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
+        self._show_context_menu(x, y)
+
+    def _on_key_pressed(
+        self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType
+    ) -> bool:
         if self._text_entry is not None and self._text_entry.has_focus():
             if keyval == Gdk.KEY_Escape:
                 self._cancel_text_entry()
@@ -586,6 +653,9 @@ class PinWindow(Gtk.Window):
         if not ctrl_down and keyval in (Gdk.KEY_e, Gdk.KEY_E):
             self.toggle_edit_mode()
             return True
+        if not ctrl_down and keyval in (Gdk.KEY_m, Gdk.KEY_M):
+            self.move_to_next_monitor()
+            return True
         if not ctrl_down and keyval == Gdk.KEY_space:
             self.toggle_fold()
             return True
@@ -612,6 +682,25 @@ class PinWindow(Gtk.Window):
             self.zoom = max(0.15, self.zoom * 0.87)
             self._update_size()
             self._show_badge(f"{int(round(self.zoom * 100))}%")
+            return True
+
+        # Keyboard nudge for precise alignment
+        step = 16 if shift_down else 4
+        if keyval == Gdk.KEY_Left:
+            self.pos_x -= step
+            self._apply_margins()
+            return True
+        if keyval == Gdk.KEY_Right:
+            self.pos_x += step
+            self._apply_margins()
+            return True
+        if keyval == Gdk.KEY_Up:
+            self.pos_y -= step
+            self._apply_margins()
+            return True
+        if keyval == Gdk.KEY_Down:
+            self.pos_y += step
+            self._apply_margins()
             return True
 
         return False
@@ -727,11 +816,10 @@ class PinWindow(Gtk.Window):
                     self.set_opacity(0.60)
                 send_notification(
                     "NiriPin 鼠标穿透已开启",
-                    "运行 `niripin unghost` 或按恢复快捷键可取消穿透",
+                    "按 Mod+Alt+P 或运行 `niripin unghost` 恢复",
                     enabled=self.cfg.show_notifications,
                 )
             else:
-                # None resets input region to full surface
                 surf.set_input_region(None)
                 self.set_opacity(self.pin_opacity)
                 self._show_badge("已取消鼠标穿透")
@@ -890,12 +978,22 @@ class PinWindow(Gtk.Window):
         if self.ocr_data and self.ocr_data.get("codes"):
             for code in self.ocr_data["codes"][:2]:
                 ctext = str(code.get("text", ""))
-                add_item(f"复制二维码：{ctext[:22]}", lambda t=ctext: (copy_text_to_clipboard(t), self._show_badge("已复制二维码")))
+                add_item(
+                    f"复制二维码：{ctext[:22]}",
+                    lambda t=ctext: (copy_text_to_clipboard(t), self._show_badge("已复制二维码")),
+                )
                 if ctext.startswith(("http://", "https://")):
-                    add_item("打开二维码链接", lambda u=ctext: subprocess.Popen(["xdg-open", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                    add_item(
+                        "打开二维码链接",
+                        lambda u=ctext: subprocess.Popen(["xdg-open", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                    )
         add_item("退出二次标注 (E)" if self.edit_mode else "二次标注 (E)", self.toggle_edit_mode)
         add_item("还原大小 (Space)" if self.folded else "折叠为缩略图 (Space)", self.toggle_fold)
-        add_item("恢复 100% 比例 (1)", lambda: (setattr(self, "zoom", 1.0), self._update_size(), self._show_badge("100%")))
+        add_item("移至另一显示器 (M)", self.move_to_next_monitor)
+        add_item(
+            "恢复 100% 比例 (1)",
+            lambda: (setattr(self, "zoom", 1.0), self._update_size(), self._show_badge("100%")),
+        )
         add_item("向右旋转 90° (R)", self.rotate_90)
         add_item("水平翻转 (Shift+R)", self.flip_horizontal)
         add_item("开启鼠标穿透 (H)", lambda: self.set_click_through(True))
@@ -910,6 +1008,7 @@ class PinWindow(Gtk.Window):
         pop.popup()
 
     def close_pin(self) -> None:
+        self._stop_move_tick()
         if self._menu_popover is not None:
             try:
                 self._menu_popover.popdown()
@@ -925,11 +1024,11 @@ class PinWindow(Gtk.Window):
         except Exception:
             pass
 
-    def _show_badge(self, text: str) -> None:
+    def _show_badge(self, text: str, duration_ms: int = 1400) -> None:
         self._badge_text = text
         if self._badge_timer:
             GLib.source_remove(self._badge_timer)
-        self._badge_timer = GLib.timeout_add(1400, self._clear_badge)
+        self._badge_timer = GLib.timeout_add(duration_ms, self._clear_badge)
         self.canvas.queue_draw()
 
     def _clear_badge(self) -> bool:
@@ -941,10 +1040,9 @@ class PinWindow(Gtk.Window):
     # ── Rendering helpers ─────────────────────────────────────────────────────
 
     def draw_frame_shadow(self, cr: cairo.Context, pad: float, iw: float, ih: float) -> None:
-        # Layered soft shadow around the pinned image
         for i in range(4, 0, -1):
-            spread = i * 2.2
-            alpha = 0.09 * (5 - i) * 0.45
+            spread = i * 2.4
+            alpha = 0.11 * (5 - i) * 0.45
             cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
             cr.rectangle(pad - spread * 0.5, pad - spread * 0.3 + 2.0, iw + spread, ih + spread)
             cr.fill()
@@ -952,7 +1050,6 @@ class PinWindow(Gtk.Window):
     def draw_foreground_overlay(self, cr: cairo.Context, pad: float, iw: float, ih: float) -> None:
         ar, ag, ab, _ = self.cfg.hex_to_rgba(self.cfg.accent_color, 1.0)
 
-        # Secondary annotations (scaled cleanly to current zoom!)
         if not self.folded and (self.ann_stack.items or self.ann_stack.active):
             cr.save()
             cr.rectangle(pad, pad, iw, ih)
@@ -972,7 +1069,6 @@ class PinWindow(Gtk.Window):
                 )
             cr.restore()
 
-        # Interactive OCR boxes right on top of pinned image!
         if not self.folded and self.ocr_active and self.ocr_data:
             img_w = max(1.0, float(self.ocr_data.get("width", self.base_image.width)))
             img_h = max(1.0, float(self.ocr_data.get("height", self.base_image.height)))
@@ -1003,19 +1099,20 @@ class PinWindow(Gtk.Window):
                 cr.stroke()
             cr.restore()
 
-        # Crisp PixPin hairline border (accent glow when hovered/editing/OCR)
+        # Always-visible crisp PixPin double-border (dark outer halo + accent border)
         cr.save()
-        if self.edit_mode or self.ocr_active or self._hovered:
-            cr.set_source_rgba(ar, ag, ab, 0.92)
-            cr.set_line_width(1.8)
-        else:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.26)
-            cr.set_line_width(1.1)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.45)
+        cr.set_line_width(3.0)
+        cr.rectangle(pad - 1.0, pad - 1.0, iw + 2.0, ih + 2.0)
+        cr.stroke()
+
+        alpha = 0.98 if (self.edit_mode or self.ocr_active or self._hovered) else 0.78
+        cr.set_source_rgba(ar, ag, ab, alpha)
+        cr.set_line_width(2.0 if (self.edit_mode or self.ocr_active or self._hovered) else 1.5)
         cr.rectangle(pad - 0.5, pad - 0.5, iw + 1.0, ih + 1.0)
         cr.stroke()
         cr.restore()
 
-        # Transient badge (zoom %, opacity %, OCR status)
         if self._badge_text:
             cr.save()
             layout = PangoCairo.create_layout(cr)
@@ -1025,7 +1122,7 @@ class PinWindow(Gtk.Window):
             bw, bh = tw + 16.0, th + 10.0
             bx = pad + max(4.0, (iw - bw) * 0.5)
             by = pad + 8.0
-            cr.set_source_rgba(0.08, 0.09, 0.13, 0.88)
+            cr.set_source_rgba(0.08, 0.09, 0.13, 0.90)
             self._rounded_rect(cr, bx, by, bw, bh, 6.0)
             cr.fill()
             cr.set_source_rgba(0.96, 0.97, 1.0, 0.98)
